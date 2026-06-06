@@ -100,6 +100,7 @@ let mouseBendEnabled = true;
 let mouseBendActive = false;
 let mouseBendPower = 1;
 let lastSynthDetune = null;
+const pointerHeldNotes = new Map(); // pointerId → midiNote
 
 function bendAmount(rawValue = pitchBend) {
   return Math.max(-1, Math.min(1, rawValue * bendIntensity));
@@ -347,6 +348,13 @@ function releaseComputerKeys() {
   updateComputerBend();
 }
 
+function releasePointerNotes() {
+  for (const note of pointerHeldNotes.values()) {
+    onNoteOff(note);
+  }
+  pointerHeldNotes.clear();
+}
+
 function changeComputerOctave(delta) {
   computerOctave = Math.max(1, Math.min(7, computerOctave + delta));
   refreshDeviceName();
@@ -541,6 +549,7 @@ function initComputerKeyboard() {
   window.addEventListener('keydown', onComputerKeyDown);
   window.addEventListener('keyup', onComputerKeyUp);
   window.addEventListener('blur', releaseComputerKeys);
+  window.addEventListener('blur', releasePointerNotes);
   initComputerControlButtons();
 }
 
@@ -586,28 +595,117 @@ function pointerIsInControlPanel() {
   return document.elementFromPoint(mouseX, mouseY)?.closest?.('.bend-panel');
 }
 
+function pointerNoteAt(x, y) {
+  const ky = height - KEY_H;
+  if (y < ky || y > height) return null;
+
+  const kw = wkw();
+  const bkw = kw * 0.58;
+  const bkh = KEY_H * 0.62;
+
+  for (let n = MIDI_MIN; n <= MIDI_MAX; n++) {
+    const k = keyInfo[n];
+    if (!k.isBlack) continue;
+    const cx = (k.wi + 0.5) * kw;
+    if (x >= cx - bkw / 2 && x <= cx + bkw / 2 && y >= ky && y <= ky + bkh) {
+      return n;
+    }
+  }
+
+  for (let n = MIDI_MIN; n <= MIDI_MAX; n++) {
+    const k = keyInfo[n];
+    if (k.isBlack) continue;
+    const keyX = k.wi * kw;
+    if (x >= keyX && x <= keyX + kw && y >= ky && y <= height) {
+      return n;
+    }
+  }
+
+  return null;
+}
+
+function playPointerNote(pointerId, x, y) {
+  const note = pointerNoteAt(x, y);
+  if (note === null) return false;
+
+  const previousNote = pointerHeldNotes.get(pointerId);
+  if (previousNote === note) return true;
+  if (previousNote !== undefined) onNoteOff(previousNote);
+
+  pointerHeldNotes.set(pointerId, note);
+  onNoteOn(note, 104);
+  return true;
+}
+
+function releasePointerNote(pointerId) {
+  const note = pointerHeldNotes.get(pointerId);
+  if (note === undefined) return;
+  pointerHeldNotes.delete(pointerId);
+  onNoteOff(note);
+}
+
 function stopMouseBend() {
   mouseBendActive = false;
   pitchBend = computerBend;
 }
 
 function mousePressed() {
-  if (!mouseBendEnabled || pointerIsInControlPanel()) return;
+  if (pointerIsInControlPanel()) return;
+  if (playPointerNote('mouse', mouseX, mouseY)) return;
+  if (!mouseBendEnabled) return;
   mouseBendActive = true;
   setMouseBendFromPointer();
 }
 
+function mouseDragged() {
+  if (pointerHeldNotes.has('mouse')) {
+    playPointerNote('mouse', mouseX, mouseY);
+    return false;
+  }
+}
+
 function mouseReleased() {
+  releasePointerNote('mouse');
   if (mouseBendActive) stopMouseBend();
 }
 
 function touchStarted() {
-  mousePressed();
-  return !mouseBendActive;
+  if (pointerIsInControlPanel()) return true;
+
+  let played = false;
+  for (const t of touches) {
+    played = playPointerNote(t.id, t.x, t.y) || played;
+  }
+
+  if (!played && mouseBendEnabled) {
+    mouseBendActive = true;
+    setMouseBendFromPointer();
+  }
+
+  return !played && !mouseBendActive;
+}
+
+function touchMoved() {
+  let played = false;
+  for (const t of touches) {
+    if (pointerHeldNotes.has(t.id)) {
+      played = playPointerNote(t.id, t.x, t.y) || played;
+    }
+  }
+
+  if (!played && mouseBendActive) setMouseBendFromPointer();
+  return !played && !mouseBendActive;
 }
 
 function touchEnded() {
-  mouseReleased();
+  const activeTouchIds = new Set(touches.map(t => t.id));
+  for (const pointerId of [...pointerHeldNotes.keys()]) {
+    if (typeof pointerId === 'number' && !activeTouchIds.has(pointerId)) {
+      releasePointerNote(pointerId);
+    }
+  }
+
+  if (!touches.length && mouseBendActive) stopMouseBend();
 }
 
 function drawMouseBendGuide() {
